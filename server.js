@@ -150,7 +150,7 @@ const isPublic = uid => { const u = db.users.find(x => x.id === uid); return !!u
 // call sites below just does `saveDb();` with no await and no return value, so this stays
 // safe to call bare — a failed write is logged, never thrown, never blocks the response.
 //
-// saveAll does DELETE FROM <table>; INSERT ... per collection, which is only safe run one at a
+// saveAll writes the rows that changed since the last save (db.js), which is only safe run one at a
 // time. saveChain below is the fix: every saveDb() call is appended to one standing promise, so
 // saveAll never runs concurrently with itself (see Forvia's own db.js comment on why: two
 // overlapping calls used to duplicate every row in production).
