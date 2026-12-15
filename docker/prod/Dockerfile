@@ -34,7 +34,7 @@ RUN apk add --no-cache tini su-exec
 
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
-COPY package.json server.js db.js ./
+COPY package.json server.js db.js sync-merge.js ./
 COPY --chmod=755 docker/prod/entrypoint.sh /usr/local/bin/forvia-entrypoint
 RUN mkdir -p /data && chown node:node /data
 

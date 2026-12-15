@@ -20,6 +20,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import webpush from 'web-push';
 import { ensureSchema, loadAll, saveAll, loadAllStates, saveState, deleteState, appendAudit, auditAll, auditDeleteIds, auditClearAll } from './db.js';
+import { mergeState, OWN_RULES } from './sync-merge.js';
 
 const PORT = +(process.env.PORT || 3000);
 const DATA = process.env.DATA_DIR || '/data';
@@ -151,18 +152,27 @@ const isPublic = uid => { const u = db.users.find(x => x.id === uid); return !!u
 // call sites below just does `saveDb();` with no await and no return value, so this stays
 // safe to call bare — a failed write is logged, never thrown, never blocks the response.
 //
-// saveAll does DELETE FROM <table>; INSERT ... per collection, which is only safe run one at a
+// saveAll writes the rows that changed since the last save (db.js), which is only safe run one at a
 // time. saveChain below is the fix: every saveDb() call is appended to one standing promise, so
 // saveAll never runs concurrently with itself (see Forvia's own db.js comment on why: two
 // overlapping calls used to duplicate every row in production).
 let saveChain = Promise.resolve();
-// Returns the chained promise so a caller that genuinely needs the write to be durable before
-// it responds — POST /internal/user below is the one that does — can `await saveDb()`. Every
-// other call site in this file still just calls it bare, same fire-and-forget as always; a
-// returned promise nobody awaits behaves identically to no return value at all.
+// Every write still on its way to Postgres. shutdown() (see "boot") waits for these, so a deploy
+// never drops a change the user was already told about.
+const pendingWrites = new Set();
+function track(write) {
+  const settled = write.catch(() => {}).finally(() => pendingWrites.delete(settled));
+  pendingWrites.add(settled);
+  return write;
+}
+// Returns a promise that REJECTS if this save failed, so a caller that needs the write to be
+// durable before it responds — POST /internal/user below — can `await saveDb()` and find out.
+// Every other call site just calls it bare: the failure is logged here, and the chain itself
+// never rejects, so one failed save doesn't stop the next (nor raise an unhandledRejection).
 function saveDb() {
-  saveChain = saveChain.then(() => saveAll(db)).catch(e => console.error('saveDb failed:', e.message));
-  return saveChain;
+  const save = saveChain.then(() => saveAll(db));
+  saveChain = save.catch(e => console.error('saveDb failed:', e.message));
+  return track(save);
 }
 
 // Per-user training state (routines, workouts, bodyweight, nutrition diary...) — same
@@ -170,13 +180,29 @@ function saveDb() {
 // state-<uid>.json.
 const stateCache = new Map();
 function readState(uid) { return stateCache.get(uid) || null; }
+// Both reject if Postgres did, after logging it. Call them inside withStateLock.
 function writeState(uid, state) {
   stateCache.set(uid, state);
-  saveState(uid, state).catch(e => console.error('saveState failed:', uid, e.message));
+  const save = saveState(uid, state);
+  save.catch(e => console.error('saveState failed:', uid, e.message));
+  return track(save);
 }
 function removeState(uid) {
   stateCache.delete(uid);
-  deleteState(uid).catch(e => console.error('deleteState failed:', uid, e.message));
+  const removal = deleteState(uid);
+  removal.catch(e => console.error('deleteState failed:', uid, e.message));
+  return track(removal);
+}
+// One read-merge-write of a user's state at a time. PUT /api/data waits for Nebula between
+// reading the stored state and writing the merged one, so two devices syncing at once would
+// otherwise both merge against the same old state and the last to finish would erase what the
+// other had just added. Other users are never held up.
+const stateLocks = new Map();   // uid -> promise of the last queued job, never rejects
+function withStateLock(uid, job) {
+  const run = (stateLocks.get(uid) || Promise.resolve()).then(job);
+  const tail = run.catch(() => {}).then(() => { if (stateLocks.get(uid) === tail) stateLocks.delete(uid); });
+  stateLocks.set(uid, tail);
+  return run;
 }
 
 // PUT /api/data otherwise replaces a user's whole state with whatever the pushing device has
@@ -241,6 +267,13 @@ function mergeFoodDiaryInto(uid, incoming) {
   }
   incoming.foodDiary = merged;
   incoming.deletedFoodEntryIds = [...tombById.values()];
+}
+
+// streakSaves (days paid for with Forvia Coin) are written by the server, not the device: a
+// device that hasn't heard of one yet would erase it on its next sync. Append-only, so a union.
+function mergeStreakSavesInto(uid, incoming) {
+  const days = new Set([...(readState(uid)?.streakSaves || []), ...(Array.isArray(incoming.streakSaves) ? incoming.streakSaves : [])]);
+  if (days.size) incoming.streakSaves = [...days].sort();
 }
 
 /* ---------- workout photos / avatars ---------- */
@@ -663,7 +696,7 @@ function pruneAudit() {
   const keepIds = new Set(keep.map(r => r.id));
   const dropIds = auditCache.filter(r => !keepIds.has(r.id)).map(r => r.id);
   auditCache = keep;
-  auditDeleteIds(dropIds).catch(e => console.error('audit prune failed:', e.message));
+  track(auditDeleteIds(dropIds)).catch(e => console.error('audit prune failed:', e.message));
 }
 
 // Never throws: a log that can't be written must not break signing in. The Postgres write is
@@ -683,7 +716,7 @@ function audit(req, ev, f = {}) {
   if (ip) rec.ip = ip;
   auditCache.push(rec);
   auditCount++;
-  appendAudit(rec).catch(e => console.error('audit write failed:', e.message));
+  track(appendAudit(rec)).catch(e => console.error('audit write failed:', e.message));
   // Amortized: a 5000-event cap prunes once per ~1250 events.
   if (AUDIT_MAX && auditCount > AUDIT_MAX * 1.25) pruneAudit();
 }
@@ -801,9 +834,26 @@ function requireInternal(req, res) {
 // trusted caller, but it never needs either of those, so they're left out even here rather than
 // relying on Nebula's own code to never log/forward a response it didn't ask for.
 function internalUser(u) {
-  const { pwd, sessions, ...rest } = u;
+  const { pwd, sessions, balanceKeys, ...rest } = u;
   return rest;
 }
+
+// Applies `patch` to a user and waits for it to be stored. A failed save also undoes it in memory:
+// left there, the next save of anything would persist a change Nebula was told had failed.
+async function patchAndSave(u, patch) {
+  const before = new Map(Object.keys(patch).map(k => [k, { had: Object.hasOwn(u, k), value: u[k] }]));
+  Object.assign(u, patch);
+  try { await saveDb(); }
+  catch (e) {
+    for (const [k, { had, value }] of before) {
+      if (u[k] !== patch[k]) continue;   // changed again since — that newer value stands
+      if (had) u[k] = value; else delete u[k];
+    }
+    throw e;
+  }
+}
+const BALANCES = ['coins', 'aiScanCredits'];
+const BALANCE_KEYS_KEPT = 200;   // per user; a repeat comes within seconds, or days for Stripe
 
 const routes = {
   // Identity only now — rank/perks/badges/pro used to ride along here too. The frontend calls
@@ -821,10 +871,23 @@ const routes = {
     const body = await readBody(req);
     if (!body.state || typeof body.state !== 'object') return json(res, 400, { error: 'state required' });
     delete body.state.active;              // in-progress workouts stay device-local
-    const importedNewWorkouts = mergeWorkoutsInto(user.id, body.state);
-    mergeFoodDiaryInto(user.id, body.state);
-    const state = await scanViaNebula(user.id, body.state, importedNewWorkouts);
-    writeState(user.id, state);
+    const state = await withStateLock(user.id, async () => {
+      // The account may have been deleted while this sync waited its turn.
+      if (!db.users.some(u => u.id === user.id)) return null;
+      // An app from before `sync` can't say what it deleted, so merging would bring it all back:
+      // its push still replaces these fields, as it always did. The stamps are kept for the rest.
+      if (body.state.sync) body.state = mergeState(readState(user.id), body.state);
+      else if (readState(user.id)?.sync) body.state.sync = readState(user.id).sync;
+      const importedNewWorkouts = mergeWorkoutsInto(user.id, body.state);
+      mergeFoodDiaryInto(user.id, body.state);
+      mergeStreakSavesInto(user.id, body.state);
+      const scanned = await scanViaNebula(user.id, body.state, importedNewWorkouts);
+      // Awaited: if it fails the device gets an error, keeps its copy marked as unsynced and
+      // pushes it again. The merge is by id, so repeating it is harmless.
+      await writeState(user.id, scanned);
+      return scanned;
+    });
+    if (!state) return json(res, 401, { error: 'not signed in' });
     // workouts/deletedWorkoutIds and foodDiary/deletedFoodEntryIds go back in the response too —
     // the merges above can add something this exact push didn't know about (logged from another
     // device meanwhile), and without handing that back, this device wouldn't see it until its
@@ -833,6 +896,9 @@ const routes = {
       ok: true, ts: state._ts || null,
       workouts: state.workouts, deletedWorkoutIds: state.deletedWorkoutIds,
       foodDiary: state.foodDiary, deletedFoodEntryIds: state.deletedFoodEntryIds,
+      streakSaves: state.streakSaves || [],
+      // Everything else, for the app to fold back in with the same mergeState.
+      merged: { ...Object.fromEntries(Object.entries(state).filter(([k]) => !OWN_RULES.includes(k))), sync: state.sync || {} },
     });
   },
 
@@ -1278,7 +1344,7 @@ div{max-width:360px}h1{font-size:20px;margin:0 0 8px}p{color:#9db8a8;line-height
     db.users = db.users.filter(u => u.id !== id);
     db.subs = db.subs.filter(s => s.userId !== id);
     saveDb();
-    removeState(id);
+    withStateLock(id, () => removeState(id)).catch(() => {});   // after any sync still running; logged in removeState
     try { fs.rmSync(uploadsDir(id), { recursive: true, force: true }); } catch {}
     // Nebula owns follows/reactions/comments/taskCompletions/boxes/etc — best-effort, doesn't
     // block this response (deleting your own account here must never hang on the other service).
@@ -2016,9 +2082,31 @@ const internalRoutes = {
     const body = await readBody(req);
     const u = db.users.find(x => x.id === body.uid);
     if (!u) return json(res, 404, { error: 'not found' });
-    Object.assign(u, body.patch || {});
-    await saveDb();
+    await patchAndSave(u, body.patch || {});
     json(res, 200, { ok: true });
+  },
+  // Adds `delta` to a balance, on the value stored here rather than on Nebula's copy, which can be
+  // seconds old. `key` names the operation: it is saved in the same row as the balance, so
+  // repeating one whose answer got lost changes nothing. `patch` is for what the same purchase
+  // buys (a Pro day), saved or refused together with it. Answers once it is on disk.
+  'POST /internal/balance': async (req, res) => {
+    if (!requireInternal(req, res)) return;
+    const { uid, field, delta, key, patch = {} } = await readBody(req);
+    if (!BALANCES.includes(field) || !Number.isSafeInteger(delta) || !delta || typeof key !== 'string' || !key) {
+      return json(res, 400, { error: 'field, whole delta and key required' });
+    }
+    // One at a time per user, so a repeat waits to learn whether the first one was really saved.
+    const [code, body] = await withStateLock('balance:' + uid, async () => {
+      const u = db.users.find(x => x.id === uid);
+      if (!u) return [404, { error: 'no such user' }];
+      const balance = u[field] || 0;
+      if (u.balanceKeys?.includes(key)) return [200, { applied: false, balance }];
+      if (balance + delta < 0 && delta < 0) return [409, { error: 'insufficient balance', balance }];
+      const changes = { ...patch, [field]: balance + delta, balanceKeys: [...(u.balanceKeys || []), key].slice(-BALANCE_KEYS_KEPT) };
+      await patchAndSave(u, changes);
+      return [200, { applied: true, balance: balance + delta }];
+    });
+    json(res, code, body);
   },
   // A user's synced state — Nebula reads this for XP/streak calc, anti-cheat, the import-level
   // cap, task grading, and the social feed's workout cards.
@@ -2035,7 +2123,17 @@ const internalRoutes = {
     if (!requireInternal(req, res)) return;
     const body = await readBody(req);
     if (!body.uid || !body.state || typeof body.state !== 'object') return json(res, 400, { error: 'uid and state required' });
-    writeState(body.uid, body.state);
+    await withStateLock(body.uid, async () => {
+      // Nebula sends its own mirror of the whole state, which can predate a sync that finished
+      // while this request was on its way — merged like a device's push, so it can't erase one.
+      if (readState(body.uid)) {
+        body.state = mergeState(readState(body.uid), body.state);
+        mergeWorkoutsInto(body.uid, body.state);
+        mergeFoodDiaryInto(body.uid, body.state);
+        mergeStreakSavesInto(body.uid, body.state);
+      }
+      await writeState(body.uid, body.state);
+    });
     json(res, 200, { ok: true });
   },
   // Bulk version of the above — Nebula's own stateCache mirror uses this once at boot (same
@@ -2051,6 +2149,7 @@ const internalRoutes = {
 };
 
 /* ---------- boot ---------- */
+const SHUTDOWN_MS = 8000;   // under docker stop's 10 s
 // Nothing above this point talks to Postgres — db/stateCache/auditCache are just declared, and
 // the HTTP server doesn't start listening until they're actually populated, so no request can
 // ever observe an empty in-memory mirror.
@@ -2078,6 +2177,24 @@ async function main() {
       if (!res.headersSent) json(res, 500, { error: 'server error' });
     }
   });
+
+  // Docker sends SIGTERM on every deploy and kills the process 10 s later. Stop taking requests,
+  // let the ones in flight finish, and write everything still pending before exiting.
+  let stopping = false;
+  async function shutdown(signal) {
+    if (stopping) return;
+    stopping = true;
+    console.log(`${signal}: finishing pending work`);
+    setTimeout(() => { console.error(`shutdown timed out with ${pendingWrites.size} writes pending`); process.exit(1); }, SHUTDOWN_MS);
+    const closed = new Promise(resolve => server.close(resolve));
+    server.closeIdleConnections();
+    // A request that never ends must not cost everyone else their writes.
+    await Promise.race([closed, new Promise(resolve => setTimeout(resolve, SHUTDOWN_MS / 2))]);
+    while (pendingWrites.size) await Promise.all(pendingWrites);
+    process.exit(0);
+  }
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 
   server.listen(PORT, () => console.log(`forvia-core on :${PORT} (origin=${ORIGIN})`));
 }
