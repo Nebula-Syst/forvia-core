@@ -19,6 +19,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import webpush from 'web-push';
 import { ensureSchema, loadAll, saveAll, loadAllStates, saveState, deleteState, appendAudit, auditAll, auditDeleteIds, auditClearAll } from './db.js';
+import { mergeState, OWN_RULES } from './sync-merge.js';
 
 const PORT = +(process.env.PORT || 3000);
 const DATA = process.env.DATA_DIR || '/data';
@@ -795,6 +796,10 @@ const routes = {
     const state = await withStateLock(user.id, async () => {
       // The account may have been deleted while this sync waited its turn.
       if (!db.users.some(u => u.id === user.id)) return null;
+      // An app from before `sync` can't say what it deleted, so merging would bring it all back:
+      // its push still replaces these fields, as it always did. The stamps are kept for the rest.
+      if (body.state.sync) body.state = mergeState(readState(user.id), body.state);
+      else if (readState(user.id)?.sync) body.state.sync = readState(user.id).sync;
       const importedNewWorkouts = mergeWorkoutsInto(user.id, body.state);
       mergeFoodDiaryInto(user.id, body.state);
       mergeStreakSavesInto(user.id, body.state);
@@ -814,6 +819,8 @@ const routes = {
       workouts: state.workouts, deletedWorkoutIds: state.deletedWorkoutIds,
       foodDiary: state.foodDiary, deletedFoodEntryIds: state.deletedFoodEntryIds,
       streakSaves: state.streakSaves || [],
+      // Everything else, for the app to fold back in with the same mergeState.
+      merged: { ...Object.fromEntries(Object.entries(state).filter(([k]) => !OWN_RULES.includes(k))), sync: state.sync || {} },
     });
   },
 
@@ -2002,6 +2009,7 @@ const internalRoutes = {
       // Nebula sends its own mirror of the whole state, which can predate a sync that finished
       // while this request was on its way — merged like a device's push, so it can't erase one.
       if (readState(body.uid)) {
+        body.state = mergeState(readState(body.uid), body.state);
         mergeWorkoutsInto(body.uid, body.state);
         mergeFoodDiaryInto(body.uid, body.state);
         mergeStreakSavesInto(body.uid, body.state);
