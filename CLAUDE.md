@@ -18,8 +18,8 @@ comments and commit messages in English.
 2. **Milestone = the next version.** Each repo keeps one open milestone, named after the release
    it becomes (`vX.Y.Z`, like the closed ones). List it with
    `gh api repos/Nebula-Syst/forvia-core/milestones -q '.[].title'`; if there is none, create it from
-   the last release (`gh release list -R Nebula-Syst/forvia-core -L 1`): patch for fixes/docs/chores,
-   minor as soon as it holds a feature —
+   the last release (`gh release list -R Nebula-Syst/forvia-core -L 1`): patch or
+   minor by the rule in "Versions" below —
    `gh api repos/Nebula-Syst/forvia-core/milestones -f title=vX.Y.Z`. A feature landing in a patch
    milestone renames it: `gh api -X PATCH repos/Nebula-Syst/forvia-core/milestones/<n> -f title=vX.Y+1.0`.
 3. **Branch from the issue**, never commit to `main`:
@@ -42,12 +42,25 @@ comments and commit messages in English.
    `Closes #<n>` is required so merging closes the issue. Wait for `CI` to pass. Don't merge it
    yourself unless asked — a teammate reviews and merges.
 7. **Release = deploy to production.** Only when asked, and only once every issue in the
-   milestone is closed:
+   milestone is closed. The version goes up first, in a PR of its own; a release whose tag doesn't
+   match `package.json` fails before building:
+   ```bash
+   npm version X.Y.Z --no-git-tag-version
+   ```
+   Then:
    ```bash
    gh release create vX.Y.Z -R Nebula-Syst/forvia-core --target main --title forvia-core_vX.Y.Z --generate-notes
    gh api -X PATCH repos/Nebula-Syst/forvia-core/milestones/<n> -f state=closed
    gh run watch -R Nebula-Syst/forvia-core <run-id>   # build + deploy, then check the live site
    ```
+
+## Versions
+
+- **Patch**: fixes, dependencies, Docker, CI, tests, docs and internal changes.
+- **Minor**: something new that a user can see or use.
+- **Major**: incompatible changes. One exception: the complete product will be **v2.0.0** in all four
+  repos (Forvia, forvia-core, forvia-landing, forvia-mobile); after that each goes at its own pace.
+- Published releases and tags are never renumbered or deleted.
 
 ## How it deploys
 
