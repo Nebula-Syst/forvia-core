@@ -124,7 +124,7 @@ test('SIGTERM finishes the request in flight and the writes behind it', async ()
     const { c, user } = await register(s.url);
     // Saves are slow, so the rename below is answered long before it reaches the table.
     await own.query(`CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.5); RETURN NEW; END $$`);
-    await own.query('CREATE TRIGGER slow BEFORE INSERT ON kv_users FOR EACH ROW EXECUTE FUNCTION slow()');
+    await own.query('CREATE TRIGGER slow BEFORE INSERT OR UPDATE ON kv_users FOR EACH ROW EXECUTE FUNCTION slow()');
     assert.equal((await c.post('/api/account/name', { firstName: 'Last', lastName: 'Change' })).status, 200);
     scanDelay = 300;
     const seen = scans;
@@ -143,7 +143,7 @@ test('SIGTERM still exits within the limit when Postgres never answers', async (
   try {
     const { c } = await register(s.url);
     await own.query(`CREATE FUNCTION stuck() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(60); RETURN NEW; END $$`);
-    await own.query('CREATE TRIGGER stuck BEFORE INSERT ON kv_users FOR EACH ROW EXECUTE FUNCTION stuck()');
+    await own.query('CREATE TRIGGER stuck BEFORE INSERT OR UPDATE ON kv_users FOR EACH ROW EXECUTE FUNCTION stuck()');
     await c.post('/api/account/name', { firstName: 'A', lastName: 'B' });
     const t0 = Date.now();
     await s.stop();
