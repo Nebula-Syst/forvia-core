@@ -19,6 +19,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import webpush from 'web-push';
 import { ensureSchema, loadAll, saveAll, loadAllStates, saveState, deleteState, appendAudit, auditAll, auditDeleteIds, auditClearAll } from './db.js';
+import { mergeState, OWN_RULES } from './sync-merge.js';
 
 const PORT = +(process.env.PORT || 3000);
 const DATA = process.env.DATA_DIR || '/data';
@@ -772,9 +773,26 @@ function requireInternal(req, res) {
 // trusted caller, but it never needs either of those, so they're left out even here rather than
 // relying on Nebula's own code to never log/forward a response it didn't ask for.
 function internalUser(u) {
-  const { pwd, sessions, ...rest } = u;
+  const { pwd, sessions, balanceKeys, ...rest } = u;
   return rest;
 }
+
+// Applies `patch` to a user and waits for it to be stored. A failed save also undoes it in memory:
+// left there, the next save of anything would persist a change Nebula was told had failed.
+async function patchAndSave(u, patch) {
+  const before = new Map(Object.keys(patch).map(k => [k, { had: Object.hasOwn(u, k), value: u[k] }]));
+  Object.assign(u, patch);
+  try { await saveDb(); }
+  catch (e) {
+    for (const [k, { had, value }] of before) {
+      if (u[k] !== patch[k]) continue;   // changed again since — that newer value stands
+      if (had) u[k] = value; else delete u[k];
+    }
+    throw e;
+  }
+}
+const BALANCES = ['coins', 'aiScanCredits'];
+const BALANCE_KEYS_KEPT = 200;   // per user; a repeat comes within seconds, or days for Stripe
 
 const routes = {
   // Identity only now — rank/perks/badges/pro used to ride along here too. The frontend calls
@@ -795,6 +813,10 @@ const routes = {
     const state = await withStateLock(user.id, async () => {
       // The account may have been deleted while this sync waited its turn.
       if (!db.users.some(u => u.id === user.id)) return null;
+      // An app from before `sync` can't say what it deleted, so merging would bring it all back:
+      // its push still replaces these fields, as it always did. The stamps are kept for the rest.
+      if (body.state.sync) body.state = mergeState(readState(user.id), body.state);
+      else if (readState(user.id)?.sync) body.state.sync = readState(user.id).sync;
       const importedNewWorkouts = mergeWorkoutsInto(user.id, body.state);
       mergeFoodDiaryInto(user.id, body.state);
       mergeStreakSavesInto(user.id, body.state);
@@ -814,6 +836,8 @@ const routes = {
       workouts: state.workouts, deletedWorkoutIds: state.deletedWorkoutIds,
       foodDiary: state.foodDiary, deletedFoodEntryIds: state.deletedFoodEntryIds,
       streakSaves: state.streakSaves || [],
+      // Everything else, for the app to fold back in with the same mergeState.
+      merged: { ...Object.fromEntries(Object.entries(state).filter(([k]) => !OWN_RULES.includes(k))), sync: state.sync || {} },
     });
   },
 
@@ -1962,26 +1986,36 @@ const internalRoutes = {
   // never happened. Awaiting here closes that window: a caller only ever hears "ok" once the
   // patch is durably on disk, and a crash before that now surfaces as a failed/reset request
   // (patchUser's own .catch logs it) instead of a silent, already-acknowledged loss.
-  // A failed save also undoes the patch in memory. Leaving it there would let the next save of
-  // anything persist a change Nebula was told had failed — and a retried credit purchase would
-  // then be added on top of itself.
   'POST /internal/user': async (req, res) => {
     if (!requireInternal(req, res)) return;
     const body = await readBody(req);
     const u = db.users.find(x => x.id === body.uid);
     if (!u) return json(res, 404, { error: 'not found' });
-    const patch = body.patch || {};
-    const before = new Map(Object.keys(patch).map(k => [k, { had: Object.hasOwn(u, k), value: u[k] }]));
-    Object.assign(u, patch);
-    try { await saveDb(); }
-    catch (e) {
-      for (const [k, { had, value }] of before) {
-        if (u[k] !== patch[k]) continue;   // changed again since — that newer value stands
-        if (had) u[k] = value; else delete u[k];
-      }
-      throw e;
-    }
+    await patchAndSave(u, body.patch || {});
     json(res, 200, { ok: true });
+  },
+  // Adds `delta` to a balance, on the value stored here rather than on Nebula's copy, which can be
+  // seconds old. `key` names the operation: it is saved in the same row as the balance, so
+  // repeating one whose answer got lost changes nothing. `patch` is for what the same purchase
+  // buys (a Pro day), saved or refused together with it. Answers once it is on disk.
+  'POST /internal/balance': async (req, res) => {
+    if (!requireInternal(req, res)) return;
+    const { uid, field, delta, key, patch = {} } = await readBody(req);
+    if (!BALANCES.includes(field) || !Number.isSafeInteger(delta) || !delta || typeof key !== 'string' || !key) {
+      return json(res, 400, { error: 'field, whole delta and key required' });
+    }
+    // One at a time per user, so a repeat waits to learn whether the first one was really saved.
+    const [code, body] = await withStateLock('balance:' + uid, async () => {
+      const u = db.users.find(x => x.id === uid);
+      if (!u) return [404, { error: 'no such user' }];
+      const balance = u[field] || 0;
+      if (u.balanceKeys?.includes(key)) return [200, { applied: false, balance }];
+      if (balance + delta < 0 && delta < 0) return [409, { error: 'insufficient balance', balance }];
+      const changes = { ...patch, [field]: balance + delta, balanceKeys: [...(u.balanceKeys || []), key].slice(-BALANCE_KEYS_KEPT) };
+      await patchAndSave(u, changes);
+      return [200, { applied: true, balance: balance + delta }];
+    });
+    json(res, code, body);
   },
   // A user's synced state — Nebula reads this for XP/streak calc, anti-cheat, the import-level
   // cap, task grading, and the social feed's workout cards.
@@ -2002,6 +2036,7 @@ const internalRoutes = {
       // Nebula sends its own mirror of the whole state, which can predate a sync that finished
       // while this request was on its way — merged like a device's push, so it can't erase one.
       if (readState(body.uid)) {
+        body.state = mergeState(readState(body.uid), body.state);
         mergeWorkoutsInto(body.uid, body.state);
         mergeFoodDiaryInto(body.uid, body.state);
         mergeStreakSavesInto(body.uid, body.state);
