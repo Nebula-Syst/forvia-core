@@ -1,0 +1,47 @@
+# Runs the tests on every push to main and every PR, then hands Dependabot's PRs to the shared
+# Nebula-Syst/nebula-actions workflow, which labels them and merges minor/patch ones — only after
+# the tests have passed, and only the exact commit that passed. Majors wait for a human.
+#
+# This is this repo's own file, on purpose without nebula-actions' "managed" marker: its sync.sh
+# would otherwise regenerate it and lose the differences below.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Docker PRs included, unlike nebula-actions' template: test.yml also boots the image.
+  tests:
+    uses: ./.github/workflows/test.yml
+
+  # Docker PRs are never auto-merged, and the tests above already build and boot the image.
+  dependabot:
+    needs: tests
+    if: >-
+      !cancelled() &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      !startsWith(github.head_ref, 'dependabot/docker')
+    uses: Nebula-Syst/nebula-actions/.github/workflows/dependabot.yml@v1
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    with:
+      tests-result: ${{ needs.tests.result }}
+      # A published release deploys to production here (docker-publish.yml), so releases are
+      # only ever cut by hand.
+      release: false
+    secrets:
+      DEPS_APP_ID: ${{ secrets.DEPS_APP_ID }}
+      DEPS_APP_PRIVATE_KEY: ${{ secrets.DEPS_APP_PRIVATE_KEY }}

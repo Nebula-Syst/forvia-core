@@ -1,19 +1,12 @@
-# The gate dependency updates merge through (see dependabot-automerge.yml): the server's own
-# suite against a real Postgres, then the production image booting until healthy.
+# The gate dependency updates merge through (called by ci.yml): the server's own suite against a
+# real Postgres, then the production image booting until healthy.
 name: Tests
 
 on:
-  pull_request:
-  push:
-    branches: [main]
-  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
-
-concurrency:
-  group: test-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
   test:
