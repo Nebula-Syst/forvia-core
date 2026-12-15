@@ -20,6 +20,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Before anything is built: a release that doesn't say what version it is never ships.
+      - name: Check that the tag matches package.json
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          for f in package.json package-lock.json; do
+            v=$(jq -r .version "$f")
+            [ "v$v" = "$TAG" ] || { echo "::error file=$f::$f says $v but the release is $TAG: bump it in a PR first (see CLAUDE.md)"; exit 1; }
+          done
+
       - name: Lowercase owner (registry names must be lowercase)
         id: repo
         run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
