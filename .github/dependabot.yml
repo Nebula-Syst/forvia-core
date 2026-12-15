@@ -1,5 +1,5 @@
-# Dependency updates. Minor/patch updates merge on their own once Tests is green (see
-# workflows/dependabot-automerge.yml); majors always wait for a human.
+# Dependency updates. Minor/patch updates merge on their own once the tests pass (see
+# workflows/ci.yml); majors and Docker images always wait for a human.
 version: 2
 
 updates:
@@ -9,6 +9,10 @@ updates:
       interval: weekly
     open-pull-requests-limit: 3
     groups:
+      # Every vulnerability fix in one PR. nebula-actions recognises the "-security" suffix.
+      npm-security:
+        applies-to: security-updates
+        patterns: ['*']
       core:
         patterns: ['*']
         update-types: ['minor', 'patch']

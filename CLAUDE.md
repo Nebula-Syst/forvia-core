@@ -32,14 +32,14 @@ comments and commit messages in English.
    ```bash
    npm test   # needs Postgres: the dev db on 127.0.0.1:5432 by default, or TEST_DATABASE_URL
    ```
-   (`docker/dev/run.sh up -d` brings one up). CI runs the same in `Tests`, plus booting the image.
+   (`docker/dev/run.sh up -d` brings one up). GitHub Actions runs the same in `CI`, plus booting the image.
 6. **Pull request** into `main`, with the issue's milestone and label:
    ```bash
    gh pr create -R Nebula-Syst/forvia-core --base main --title "feat: …" --assignee @me \
      --milestone vX.Y.Z --label <same as the issue> \
      --body "Closes #<n> · what changed and why · how it was tested"
    ```
-   `Closes #<n>` is required so merging closes the issue. Wait for `Tests` to pass. Don't merge it
+   `Closes #<n>` is required so merging closes the issue. Wait for `CI` to pass. Don't merge it
    yourself unless asked — a teammate reviews and merges.
 7. **Release = deploy to production.** Only when asked, and only once every issue in the
    milestone is closed:
