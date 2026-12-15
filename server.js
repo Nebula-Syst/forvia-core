@@ -13,6 +13,7 @@
    No framework, JSON-file storage, signed session cookies. */
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
@@ -410,16 +411,57 @@ const clearCookie = `gymsid=; Path=/; Max-Age=0; HttpOnly;${SECURE} SameSite=Lax
 /* ---------- password login ---------- */
 // scrypt, not bcrypt: Node ships it, so password login doesn't add a third dependency to a
 // project that advertises having only two. 64-byte derived key, per-user random salt.
-function hashPassword(password) {
+// The async version, so checking one password doesn't hold up everyone else's requests. Anything
+// checked before awaiting these may have changed by the time they return: check it after.
+const scrypt = promisify(crypto.scrypt);
+async function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  const hash = (await scrypt(password, salt, 64)).toString('hex');
   return { salt, hash };
 }
-function verifyPassword(password, salt, hash) {
-  const got = crypto.scryptSync(password, salt, 64);
+async function verifyPassword(password, salt, hash) {
+  const got = await scrypt(password, salt, 64);
   const want = Buffer.from(hash, 'hex');
   return got.length === want.length && crypto.timingSafeEqual(got, want);
 }
+/* ---------- attempt limits ---------- */
+// In memory: a restart forgets them, which is fine for slowing down guessing. Each key gets
+// `max` attempts per fixed window, counted before the password is checked so that a burst of
+// parallel requests can't slip past.
+const attempts = new Map();   // key -> { n, until }
+setInterval(() => { const now = Date.now(); for (const [k, a] of attempts) if (a.until <= now) attempts.delete(k); }, 60000).unref();
+const LIMIT_WINDOW_MS = Number(process.env.LIMIT_WINDOW_MS) || 15 * 60000;
+// Seconds left to wait, or 0 if this attempt is allowed (and now counted).
+function overLimit(key, max) {
+  const now = Date.now();
+  let a = attempts.get(key);
+  if (!a || a.until <= now) attempts.set(key, a = { n: 0, until: now + LIMIT_WINDOW_MS });
+  if (a.n >= max) return Math.ceil((a.until - now) / 1000);
+  a.n++;
+  return 0;
+}
+function tooMany(req, res, wait, what, user) {
+  audit(req, 'auth.limited', { ok: false, user, msg: what });
+  json(res, 429, { error: 'too many attempts — try again in a few minutes' }, { 'Retry-After': String(wait) });
+}
+const LOGIN_TRIES = 10;            // per email from one address
+const LOGIN_TRIES_ACCOUNT = 100;   // per email from anywhere, for guessing spread over many addresses
+const IP_TRIES = 100;              // per address, across emails — a whole gym can share one
+const PASSWORD_TRIES = 10;         // current password, once signed in
+const REGISTER_TRIES = 30;         // per address
+const FORGOT_TRIES = 5;            // emails to one inbox
+// Addresses an account has signed in from since the last restart. The per-account limit skips
+// them, so a stranger hammering an account can't keep its owner out; an owner somewhere new still
+// has the password reset email, which that limit doesn't touch either.
+const knownIps = new Map();   // uid -> Set of addresses
+function rememberIp(uid, ip) {
+  if (!ip) return;
+  const ips = knownIps.get(uid) || new Set();
+  ips.delete(ip); ips.add(ip);
+  if (ips.size > 10) ips.delete(ips.values().next().value);
+  knownIps.set(uid, ips);
+}
+
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const findByEmail = email => {
   const norm = String(email || '').trim().toLowerCase();
@@ -573,13 +615,32 @@ let auditCache = [];   // in-memory mirror of the audit_log table, same pattern 
 // All three are only as trustworthy as the proxy in front: it has to overwrite them rather than
 // pass a client-supplied one through. In 'net' mode only the network survives — enough to tell
 // one source from another, not enough to point at a person.
+//
+// CLIENT_IP_HEADER names the one header to believe, for a setup where the guess above can be
+// forged (nothing overwrites CF-Connecting-IP without Cloudflare in front). Without it a forger
+// only escapes the per-address limits; the per-account one doesn't depend on any header.
+const CLIENT_IP_HEADER = String(process.env.CLIENT_IP_HEADER || '').trim().toLowerCase();
+function callerIp(req) {
+  const first = name => String(req.headers[name] || '').split(',')[0].trim();
+  const raw = CLIENT_IP_HEADER ? first(CLIENT_IP_HEADER) : first('cf-connecting-ip') || first('x-forwarded-for') || first('x-real-ip');
+  const ip = raw.replace(/^\[|\]$/g, '').slice(0, 45);
+  return /^[0-9a-fA-F:.]{3,45}$/.test(ip) ? ip : null;    // never store a header verbatim
+}
+// What the limits count by: an IPv6 customer gets a whole /64, so that is one caller.
+function limitIp(req) {
+  const ip = callerIp(req);
+  return ip?.includes(':') && !ip.includes('.') ? net64(ip) : ip;
+}
+function net64(ip) {
+  const [head, tail] = ip.toLowerCase().split('::');
+  const h = head ? head.split(':') : [], t = tail ? tail.split(':') : [];
+  const full = tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t];
+  return full.slice(0, 4).map(g => g.replace(/^0+(?=.)/, '')).join(':') + '::/64';
+}
 function clientIp(req) {
   if (AUDIT_IP === 'off') return null;
-  const raw = String(req.headers['cf-connecting-ip'] || '').trim()
-    || String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
-    || String(req.headers['x-real-ip'] || '').trim();
-  const ip = raw.replace(/^\[|\]$/g, '').slice(0, 45);
-  if (!/^[0-9a-fA-F:.]{3,45}$/.test(ip)) return null;    // never store a header verbatim
+  const ip = callerIp(req);
+  if (!ip) return null;
   if (AUDIT_IP === 'full') return ip;
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return ip.replace(/\.\d{1,3}$/, '.0/24');
   const g = ip.split(':').filter(Boolean).slice(0, 3).join(':');
@@ -870,6 +931,10 @@ const routes = {
     if (!name) return json(res, 400, { error: 'name required' });
     if (!EMAIL_RE.test(email)) return json(res, 400, { error: 'enter a valid email address' });
     if (password.length < 8) return json(res, 400, { error: 'password must be at least 8 characters' });
+    const ip = limitIp(req);
+    const wait = ip && overLimit('register:' + ip, REGISTER_TRIES);
+    if (wait) return tooMany(req, res, wait, 'register');
+    const pwd = await hashPassword(password);
     if (findByEmail(email)) return json(res, 409, { error: 'an account already exists for that email' });
     // A valid, unused invite code is a door of its own — it lets someone in even while
     // ALLOW_REGISTER is off, same as it always has under INVITE_ONLY. One code, one account:
@@ -882,7 +947,7 @@ const routes = {
       return json(res, 403, { error: 'a valid invite code is required' });
     }
     const user = { id: crypto.randomBytes(12).toString('base64url'), name, email, created: new Date().toISOString() };
-    user.pwd = hashPassword(password);
+    user.pwd = pwd;
     if (invite) { user.invitedBy = invite.code; invite.usedBy = user.id; invite.usedAt = user.created; }
     db.users.push(user);
     saveDb();
@@ -909,6 +974,10 @@ const routes = {
   'POST /api/account/forgot-password': async (req, res) => {
     const body = await readBody(req);
     const email = String(body.email || '').trim().toLowerCase().slice(0, 254);
+    // Counted for any address, registered or not, so a 429 says nothing about who has an account.
+    const ip = limitIp(req);
+    const wait = (ip && overLimit('forgot-ip:' + ip, REGISTER_TRIES)) || overLimit('forgot:' + email, FORGOT_TRIES);
+    if (wait) return tooMany(req, res, wait, 'forgot-password');
     const user = findByEmail(email);
     let mailSent = false;
     if (user && SMTP_CONFIGURED) {
@@ -933,9 +1002,15 @@ const routes = {
     const token = String(body.token || '');
     const password = String(body.password || '');
     if (password.length < 8) return json(res, 400, { error: 'password must be at least 8 characters' });
-    const user = db.users.find(u => u.passwordResetToken?.token === token && u.passwordResetToken.expires > Date.now());
-    if (!user) return json(res, 400, { error: 'this link has expired or was already used — request a new one' });
-    user.pwd = hashPassword(password);
+    const ip = limitIp(req);
+    const wait = ip && overLimit('reset:' + ip, REGISTER_TRIES);
+    if (wait) return tooMany(req, res, wait, 'reset-password');
+    const holder = () => db.users.find(u => u.passwordResetToken?.token === token && u.passwordResetToken.expires > Date.now());
+    const pwd = holder() && await hashPassword(password);
+    const user = holder();
+    if (!pwd || !user) return json(res, 400, { error: 'this link has expired or was already used — request a new one' });
+    user.pwd = pwd;
+    attempts.delete('login:' + user.email + ' account');
     delete user.passwordResetToken;
     user.sessions = [];
     saveDb();
@@ -950,7 +1025,17 @@ const routes = {
     // Same generic error either way — knowing an email is registered would let an attacker
     // enumerate accounts.
     const fail = msg => { audit(req, 'auth.login.fail', { ok: false, uid: user?.id, msg }); return json(res, 401, { error: 'incorrect email or password' }) }
-    if (!user || !verifyPassword(String(body.password || ''), user.pwd.salt, user.pwd.hash)) return fail(user ? 'bad-password' : 'unknown-email');
+    const ip = limitIp(req), email = String(body.email || '').trim().toLowerCase().slice(0, 254);
+    const key = 'login:' + email + ' ' + (ip || 'unknown'), accountKey = 'login:' + email + ' account';
+    const known = !!user && !!knownIps.get(user.id)?.has(ip);
+    const wait = (ip && overLimit('login-ip:' + ip, IP_TRIES)) || overLimit(key, LOGIN_TRIES)
+      || (!known && overLimit(accountKey, LOGIN_TRIES_ACCOUNT));
+    if (wait) return tooMany(req, res, wait, 'login', user);
+    if (!user || !await verifyPassword(String(body.password || ''), user.pwd.salt, user.pwd.hash)) return fail(user ? 'bad-password' : 'unknown-email');
+    // Right password: these weren't guesses.
+    attempts.delete(key);
+    for (const k of ['login-ip:' + ip, ...(known ? [] : [accountKey])]) { const a = attempts.get(k); if (a) a.n--; }
+    rememberIp(user.id, ip);
     if (user.disabled) { audit(req, 'auth.login.fail', { ok: false, user, msg: 'account-disabled' }); return json(res, 403, { error: 'this account has been disabled' }) }
     if (user.deleted) { audit(req, 'auth.login.fail', { ok: false, user, msg: 'account-deleted' }); return json(res, 403, { error: 'this account has been deleted' }) }
     audit(req, 'auth.login.ok', { user });
@@ -1089,11 +1174,14 @@ const routes = {
     const body = await readBody(req);
     const password = String(body.password || '');
     if (password.length < 8) return json(res, 400, { error: 'password must be at least 8 characters' });
-    if (!verifyPassword(String(body.currentPassword || ''), user.pwd.salt, user.pwd.hash)) {
+    const wait = overLimit('password:' + user.id, PASSWORD_TRIES);
+    if (wait) return tooMany(req, res, wait, 'password', user);
+    if (!await verifyPassword(String(body.currentPassword || ''), user.pwd.salt, user.pwd.hash)) {
       audit(req, 'account.password.fail', { user, msg: 'bad-current-password' });
       return json(res, 401, { error: 'your current password is incorrect' });
     }
-    user.pwd = { ...user.pwd, ...hashPassword(password) };
+    attempts.delete('password:' + user.id);
+    user.pwd = { ...user.pwd, ...await hashPassword(password) };
     saveDb();
     audit(req, 'account.password.set', { user });
     json(res, 200, { user: publicUser(user) });
@@ -1179,7 +1267,9 @@ div{max-width:360px}h1{font-size:20px;margin:0 0 8px}p{color:#9db8a8;line-height
     const user = readSession(req);
     if (!user) return json(res, 401, { error: 'not signed in' });
     const body = await readBody(req);
-    if (!verifyPassword(String(body.password || ''), user.pwd.salt, user.pwd.hash)) {
+    const wait = overLimit('password:' + user.id, PASSWORD_TRIES);
+    if (wait) return tooMany(req, res, wait, 'password', user);
+    if (!await verifyPassword(String(body.password || ''), user.pwd.salt, user.pwd.hash)) {
       audit(req, 'account.delete.fail', { user, msg: 'bad-password' });
       return json(res, 401, { error: 'incorrect password' });
     }
@@ -1519,7 +1609,7 @@ div{max-width:360px}h1{font-size:20px;margin:0 0 8px}p{color:#9db8a8;line-height
     let password = String(body.password || '');
     if (password && password.length < 8) return json(res, 400, { error: 'password must be at least 8 characters' });
     if (!password) password = crypto.randomBytes(9).toString('base64url');
-    u.pwd = hashPassword(password);
+    u.pwd = await hashPassword(password);
     delete u.passwordResetToken;
     u.sessions = [];
     saveDb();
@@ -1558,9 +1648,10 @@ div{max-width:360px}h1{font-size:20px;margin:0 0 8px}p{color:#9db8a8;line-height
     if (!name) return json(res, 400, { error: 'name required' });
     if (!EMAIL_RE.test(email)) return json(res, 400, { error: 'enter a valid email address' });
     if (password.length < 8) return json(res, 400, { error: 'password must be at least 8 characters' });
+    const pwd = await hashPassword(password);
     if (findByEmail(email)) return json(res, 409, { error: 'an account already exists for that email' });
     const user = { id: crypto.randomBytes(12).toString('base64url'), name, email, created: new Date().toISOString() };
-    user.pwd = hashPassword(password);
+    user.pwd = pwd;
     db.users.push(user);
     saveDb();
     audit(req, 'admin.user.create', { user: admin, target: user });
